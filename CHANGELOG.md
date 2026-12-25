@@ -2,6 +2,10 @@
 
 The changes of each release of this fork. The release pages on GitHub list every commit.
 
+## Unreleased
+
+- A control plane machine that holds the cluster's shared API address of a `Layer2VIPConfig` document gives it up before it leaves etcd at deletion, so another control plane machine takes the address without waiting for the etcd lease to expire.
+
 ## v0.6.0
 
 The first final release of this fork. The controller is the one of v0.6.0-alpha.3, built on this fork's bootstrap provider module v0.7.0.
