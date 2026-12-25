@@ -16,6 +16,12 @@ import (
 	"strings"
 	"sync"
 
+	cosiv1alpha1 "github.com/cosi-project/runtime/api/v1alpha1"
+	"github.com/cosi-project/runtime/pkg/resource"
+	"github.com/cosi-project/runtime/pkg/state"
+	"github.com/cosi-project/runtime/pkg/state/impl/inmem"
+	"github.com/cosi-project/runtime/pkg/state/impl/namespaced"
+	protobufserver "github.com/cosi-project/runtime/pkg/state/protobuf/server"
 	"github.com/gobuffalo/flect"
 	bootstrapv1alpha3 "github.com/kubehenge/cluster-api-bootstrap-provider-talos/api/v1alpha3"
 	"github.com/pkg/errors"
@@ -387,7 +393,7 @@ func generateCRD(gvk schema.GroupVersionKind, properties map[string]apiextension
 }
 
 func startMachineServer(ctx context.Context, secretsBundle *secrets.Bundle) (*machineService, string, error) {
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "localhost:0")
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", err
 	}
@@ -431,7 +437,10 @@ func startMachineServer(ctx context.Context, secretsBundle *secrets.Bundle) (*ma
 
 	machineService := &machineService{
 		resetChan: make(chan struct{}, 10),
+		resources: state.WrapCore(namespaced.NewState(inmem.Build)),
 	}
+
+	cosiv1alpha1.RegisterStateServer(machineServer, protobufserver.NewState(cosiState{machineService.resources, machineService}))
 
 	machine.RegisterMachineServiceServer(machineServer, machineService)
 	storage.RegisterStorageServiceServer(machineServer, machineService)
@@ -469,6 +478,49 @@ type machineService struct {
 
 	requestsMu               sync.Mutex
 	etcdRemoveMemberRequests []*machine.EtcdRemoveMemberByIDRequest
+	applyRequests            []*machine.ApplyConfigurationRequest
+	calls                    []string
+
+	// resources is what the COSI API serves; hung makes that API stop answering.
+	resources state.State
+	hung      bool
+	// onApply stands in for the node acting on an applied configuration.
+	onApply func()
+}
+
+// cosiState is the resource state of the machine; a hung one never answers a read.
+type cosiState struct {
+	state.CoreState
+
+	ms *machineService
+}
+
+func (s cosiState) Get(ctx context.Context, pointer resource.Pointer, opts ...state.GetOption) (resource.Resource, error) {
+	if s.ms.hung {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	return s.CoreState.Get(ctx, pointer, opts...)
+}
+
+func (ms *machineService) ApplyConfiguration(_ context.Context, req *machine.ApplyConfigurationRequest) (*machine.ApplyConfigurationResponse, error) {
+	ms.record("apply", req)
+
+	if ms.onApply != nil {
+		ms.onApply()
+	}
+
+	return &machine.ApplyConfigurationResponse{}, nil
+}
+
+func (ms *machineService) record(call string, apply ...*machine.ApplyConfigurationRequest) {
+	ms.requestsMu.Lock()
+	defer ms.requestsMu.Unlock()
+
+	ms.calls = append(ms.calls, call)
+	ms.applyRequests = append(ms.applyRequests, apply...)
 }
 
 func (ms *machineService) getEtcdRemoveMemberRequests() map[uint64]any {
@@ -617,6 +669,8 @@ func (ms *machineService) EtcdRemoveMemberByID(ctx context.Context, req *machine
 }
 
 func (ms *machineService) EtcdLeaveCluster(ctx context.Context, req *machine.EtcdLeaveClusterRequest) (*machine.EtcdLeaveClusterResponse, error) {
+	ms.record("leave")
+
 	return &machine.EtcdLeaveClusterResponse{}, nil
 }
 
